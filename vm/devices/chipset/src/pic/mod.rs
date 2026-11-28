@@ -259,6 +259,50 @@ struct Pic {
     /// its line is high.
     #[inspect(binary)]
     line_low_latch: u8,
+
+    /// Recent IMR writes, for diagnosing unexpected interrupt masking.
+    imr_writes: ImrWriteLog,
+}
+
+const IMR_WRITE_LOG_LEN: usize = 64;
+
+/// Recent OCW1 writes as (old IMR, new IMR).
+#[derive(Debug, Copy, Clone)]
+struct ImrWriteLog {
+    total: u64,
+    writes: [(u8, u8); IMR_WRITE_LOG_LEN],
+}
+
+impl Default for ImrWriteLog {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            writes: [(0, 0); IMR_WRITE_LOG_LEN],
+        }
+    }
+}
+
+impl ImrWriteLog {
+    fn record(&mut self, old: u8, new: u8) {
+        self.writes[self.total as usize % IMR_WRITE_LOG_LEN] = (old, new);
+        self.total += 1;
+    }
+}
+
+impl Inspect for ImrWriteLog {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let start = self.total.saturating_sub(IMR_WRITE_LOG_LEN as u64);
+        let writes = (start..self.total)
+            .map(|i| {
+                let (old, new) = self.writes[i as usize % IMR_WRITE_LOG_LEN];
+                format!("{old:#04x}->{new:#04x}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        req.respond()
+            .field("total", self.total)
+            .field("writes", writes);
+    }
 }
 
 #[derive(Copy, Clone, Debug, Inspect)]
@@ -284,6 +328,7 @@ impl Pic {
             primary,
             lines: 0,
             line_low_latch: !0,
+            imr_writes: ImrWriteLog::default(),
         }
     }
 
@@ -293,6 +338,7 @@ impl Pic {
         *self = Self {
             lines: self.lines,
             elcr: if during_icw1 { self.elcr } else { 0 },
+            imr_writes: self.imr_writes,
             ..Self::new(self.primary)
         };
     }
@@ -449,6 +495,7 @@ impl Pic {
     fn write_data(&mut self, data: u8) {
         match self.init {
             InitStage::Uninitialized | InitStage::Initialized => {
+                self.imr_writes.record(self.imr, data);
                 self.imr = data; // OCW1
             }
             InitStage::ExpectingIcw2 => {
@@ -661,6 +708,7 @@ mod save_restore {
                 elcr,
                 lines,
                 line_low_latch,
+                imr_writes: _,
             } = pic;
             Self {
                 init: match init {
@@ -838,6 +886,15 @@ mod tests {
             let serviced = first.map_or(0, |irq| 1 << irq);
             assert_eq!(pic.isr, isr & !serviced, "ISR {isr:#x}");
         }
+    }
+
+    #[test]
+    fn imr_writes_are_logged_across_reinit() {
+        let mut pic = Pic::new(true);
+        pic.write_data(0xb8);
+        pic.write_command(0b0001_0001);
+        assert_eq!(pic.imr_writes.total, 1);
+        assert_eq!(pic.imr_writes.writes[0], (0, 0xb8));
     }
 
     pub(super) fn create_pic() -> (impl Fn() -> bool, DualPic) {

@@ -135,6 +135,8 @@ struct ProcessorStatsX86 {
 const IO_HISTORY_LEN: usize = 32;
 const IO_PORT_SLOTS: usize = 32;
 const WATCH_HISTORY_LEN: usize = 256;
+/// Set in [`IoRecord::size`] for string or repeated I/O, whose data is not recorded.
+const IO_RECORD_STRING: u8 = 0x80;
 
 /// Ports whose every access is kept, so that guest read-modify-write
 /// sequences on the interrupt controller and timer can be reconstructed.
@@ -229,10 +231,15 @@ impl std::fmt::Display for IoRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:#x}:{}{}:{:#x}={:#x}",
+            "{:#x}:{}{}{}:{:#x}={:#x}",
             self.rip,
             if self.write { "out" } else { "in" },
-            self.size,
+            if self.size & IO_RECORD_STRING != 0 {
+                "s"
+            } else {
+                ""
+            },
+            self.size & !IO_RECORD_STRING,
             self.port,
             self.value
         )
@@ -848,6 +855,14 @@ impl<'a, 'b> InterceptHandler<'a, 'b> {
         let interruption_pending = message.header.execution_state.interruption_pending();
 
         if message.access_info.string_op() || message.access_info.rep_prefix() {
+            let write = message.header.intercept_access_type == HvInterceptAccessType::WRITE;
+            self.vp.backing.io_history.record(
+                message.header.rip,
+                message.port_number,
+                write,
+                message.access_info.access_size() | IO_RECORD_STRING,
+                0,
+            );
             let cache = self.vp.emulation_cache(self.intercepted_vtl);
             self.vp
                 .emulate(dev, interruption_pending, self.intercepted_vtl, cache)
