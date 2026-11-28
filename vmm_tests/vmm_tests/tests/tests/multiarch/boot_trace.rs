@@ -464,3 +464,61 @@ async fn reboot_snp_trace<T: PetriVmmBackend>(
 ) -> anyhow::Result<()> {
     traced_boot(config, &driver, false, 2).await
 }
+
+/// OpenHCL command line that makes the VP thread reenter VTL0 itself while
+/// marked idle with the scheduler tick stopped.
+const PLAY_IDLE_REENTRY_CMDLINE: &str = "OPENHCL_ENTER_MODE_SECOND=play_idle";
+
+/// [`boot_pcat_trace`] with play-idle lower VTL reentry.
+#[vmm_test(
+    hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
+    hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
+)]
+async fn boot_pcat_trace_play_idle_reentry<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(
+        config.with_openhcl_command_line(PLAY_IDLE_REENTRY_CMDLINE),
+        &driver,
+        true,
+        0,
+    )
+    .await
+}
+
+/// [`reboot_pcat_trace`] with play-idle lower VTL reentry.
+#[vmm_test(
+    hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
+    hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
+)]
+async fn reboot_pcat_trace_play_idle_reentry<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(
+        config.with_openhcl_command_line(PLAY_IDLE_REENTRY_CMDLINE),
+        &driver,
+        true,
+        1,
+    )
+    .await
+}
+
+/// [`reboot_snp_trace`] with direct lower VTL reentry.
+#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
+async fn reboot_snp_trace_fast_reentry<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(
+        config.with_openhcl_command_line(FAST_REENTRY_CMDLINE),
+        &driver,
+        false,
+        2,
+    )
+    .await
+}
