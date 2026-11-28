@@ -2098,7 +2098,18 @@ impl<'a> UhProtoPartition<'a> {
             },
         )?;
 
-        let enter_modes = EnterModes::default();
+        let mut enter_modes = EnterModes::default();
+        // Test-only override of the reentry policy, used to isolate guest
+        // failures that depend on how the kernel reenters the lower VTL.
+        if let Ok(mode) = std::env::var("OPENHCL_ENTER_MODE_SECOND") {
+            match mode.as_str() {
+                "fast" => enter_modes.second = EnterMode::Fast,
+                "play_idle" => enter_modes.second = EnterMode::PlayIdle,
+                "idle_to_vtl0" => enter_modes.second = EnterMode::IdleToVtl0,
+                _ => tracing::warn!(mode, "ignoring unknown OPENHCL_ENTER_MODE_SECOND"),
+            }
+            tracing::info!(mode, "overriding lower VTL reentry mode");
+        }
 
         let partition = Arc::new(UhPartitionInner {
             hcl,

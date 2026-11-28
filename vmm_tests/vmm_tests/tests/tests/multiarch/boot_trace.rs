@@ -218,9 +218,17 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
         let total: u64 = ide
             .as_ref()
             .map_or(0, |ide| value(ide, "total").parse().unwrap_or(0));
+        let enter_modes = diag
+            .inspect("vm/partition/enter_modes", None, Some(INSPECT_TIMEOUT))
+            .await
+            .map_or_else(
+                |_| "-".to_string(),
+                |node| format!("{}/{}", value(&node, "first"), value(&node, "second")),
+            );
         tracing::info!(
             phase,
             elapsed,
+            enter_modes,
             "PCAT_TRACE: {} | {} | eint13 total={} errors={} ignored={} now_ms={}",
             vp_summary(&vps, "0"),
             vp_summary(&vps, "1"),
@@ -393,6 +401,48 @@ async fn reboot_pcat_trace<T: PetriVmmBackend>(
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
     traced_boot(config, &driver, true, 1).await
+}
+
+/// OpenHCL command line that makes the kernel reenter VTL0 directly from the
+/// VP thread instead of from the VTL2 idle loop.
+const FAST_REENTRY_CMDLINE: &str = "OPENHCL_ENTER_MODE_SECOND=fast";
+
+/// [`boot_pcat_trace`] with direct lower VTL reentry.
+#[vmm_test(
+    hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
+    hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
+)]
+async fn boot_pcat_trace_fast_reentry<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(
+        config.with_openhcl_command_line(FAST_REENTRY_CMDLINE),
+        &driver,
+        true,
+        0,
+    )
+    .await
+}
+
+/// [`reboot_pcat_trace`] with direct lower VTL reentry.
+#[vmm_test(
+    hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
+    hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
+)]
+async fn reboot_pcat_trace_fast_reentry<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(
+        config.with_openhcl_command_line(FAST_REENTRY_CMDLINE),
+        &driver,
+        true,
+        1,
+    )
+    .await
 }
 
 /// SNP Windows boot while tracing VP and VTL2 timer state.
