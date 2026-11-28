@@ -134,6 +134,16 @@ struct ProcessorStatsX86 {
 
 const IO_HISTORY_LEN: usize = 32;
 const IO_PORT_SLOTS: usize = 32;
+const WATCH_HISTORY_LEN: usize = 256;
+
+/// Ports whose every access is kept, so that guest read-modify-write
+/// sequences on the interrupt controller and timer can be reconstructed.
+fn is_watched_port(port: u16) -> bool {
+    matches!(
+        port,
+        0x20 | 0x21 | 0xa0 | 0xa1 | 0x40..=0x43 | 0x4d0 | 0x4d1
+    )
+}
 
 /// Recent port I/O intercepts, kept so that a guest spinning on a device
 /// can be matched to the port and values it sees.
@@ -143,6 +153,8 @@ struct IoHistory {
     records: [IoRecord; IO_HISTORY_LEN],
     ports: [(u16, u64); IO_PORT_SLOTS],
     other_ports: u64,
+    watched: Vec<IoRecord>,
+    watched_dropped: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -156,14 +168,22 @@ struct IoRecord {
 
 impl IoHistory {
     fn record(&mut self, rip: u64, port: u16, write: bool, size: u8, value: u32) {
-        self.records[self.next % IO_HISTORY_LEN] = IoRecord {
+        let record = IoRecord {
             rip,
             port,
             write,
             size,
             value,
         };
+        self.records[self.next % IO_HISTORY_LEN] = record;
         self.next = self.next.wrapping_add(1);
+        if is_watched_port(port) {
+            if self.watched.len() < WATCH_HISTORY_LEN {
+                self.watched.push(record);
+            } else {
+                self.watched_dropped += 1;
+            }
+        }
         match self
             .ports
             .iter_mut()
@@ -190,20 +210,32 @@ impl Inspect for IoHistory {
         resp.field("port_counts", ports);
         let start = self.next.saturating_sub(IO_HISTORY_LEN);
         let recent = (start..self.next)
-            .map(|i| {
-                let r = &self.records[i % IO_HISTORY_LEN];
-                format!(
-                    "{:#x}:{}{}:{:#x}={:#x}",
-                    r.rip,
-                    if r.write { "out" } else { "in" },
-                    r.size,
-                    r.port,
-                    r.value
-                )
-            })
+            .map(|i| self.records[i % IO_HISTORY_LEN].to_string())
             .collect::<Vec<_>>()
             .join(" ");
         resp.field("recent", recent);
+        let watched = self
+            .watched
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        resp.field("watched", watched)
+            .field("watched_dropped", self.watched_dropped);
+    }
+}
+
+impl std::fmt::Display for IoRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:#x}:{}{}:{:#x}={:#x}",
+            self.rip,
+            if self.write { "out" } else { "in" },
+            self.size,
+            self.port,
+            self.value
+        )
     }
 }
 

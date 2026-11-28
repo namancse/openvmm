@@ -302,6 +302,15 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
                     "PCAT_TRACE: low memory inspect failed"
                 ),
             }
+            for vp in ["0", "1"] {
+                tracing::info!(
+                    phase,
+                    elapsed,
+                    "PCAT_TRACE: vp{vp} watched ports dropped={} {}",
+                    value(&vps, &format!("{vp}/backing/io_history/watched_dropped")),
+                    value(&vps, &format!("{vp}/backing/io_history/watched")),
+                );
+            }
             for path in [
                 "vm/ide/vtl0_low_memory_dma",
                 "vm/pit",
