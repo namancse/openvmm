@@ -341,8 +341,15 @@ fn inspect_low_memory(guest_memory: &GuestMemory) -> impl '_ + Inspect {
             Ok(()) => stub.iter().map(|byte| format!("{byte:02x}")).collect(),
             Err(err) => format!("error: {err}"),
         };
+        const BIOS: std::ops::Range<u64> = 0xfef80..0xff080;
+        let mut bios = vec![0u8; (BIOS.end - BIOS.start) as usize];
+        let bios = match guest_memory.read_at(BIOS.start, &mut bios) {
+            Ok(()) => bios.iter().map(|byte| format!("{byte:02x}")).collect(),
+            Err(err) => format!("error: {err}"),
+        };
         resp.field("fnv1a64_4k_pages_0_to_1m", hashes)
-            .field("bytes_0x20800_to_0x20900", stub);
+            .field("bytes_0x20800_to_0x20900", stub)
+            .field("bytes_0xfef80_to_0xff080", bios);
     })
 }
 

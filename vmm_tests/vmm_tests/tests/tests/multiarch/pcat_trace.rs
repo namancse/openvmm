@@ -259,14 +259,24 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
 
         sample_vtl2_timers(diag, phase, elapsed).await;
 
-        let progress = format!(
-            "{} {} {} {}",
-            value(&vps, "0/vtl0/registers/rip"),
-            value(&vps, "0/vtl0/registers/cs/base"),
-            value(&vps, "0/backing/stats/io_port"),
-            total
+        tracing::info!(
+            phase,
+            elapsed,
+            "PCAT_TRACE: vp0 io ports={} recent={}",
+            value(&vps, "0/backing/io_history/port_counts"),
+            value(&vps, "0/backing/io_history/recent"),
         );
-        if progress == last_progress {
+
+        // A guest spinning on a device keeps its exit counters moving, so
+        // treat "no new BIOS disk reads and not yet in long mode" as no
+        // progress.
+        let efer = u64::from_str_radix(
+            value(&vps, "0/vtl0/registers/efer").trim_start_matches("0x"),
+            16,
+        )
+        .unwrap_or(0);
+        let progress = format!("{} {}", total, efer & 0x400);
+        if progress == last_progress && efer & 0x400 == 0 {
             stalled += 1;
         } else {
             stalled = 0;
@@ -281,15 +291,26 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
                 Ok(memory) => tracing::info!(
                     phase,
                     elapsed,
-                    "PCAT_TRACE: no VP0 or disk progress; low memory pages={} stub={}",
+                    "PCAT_TRACE: no BIOS disk progress; low memory pages={} stub={} bios={}",
                     value(&memory, "fnv1a64_4k_pages_0_to_1m"),
                     value(&memory, "bytes_0x20800_to_0x20900"),
+                    value(&memory, "bytes_0xfef80_to_0xff080"),
                 ),
                 Err(err) => tracing::warn!(
                     phase,
                     error = err.as_ref() as &dyn std::error::Error,
                     "PCAT_TRACE: low memory inspect failed"
                 ),
+            }
+            for path in ["vm/pit", "vm/piix4-rtc", "vm/pic", "vm/vmtime"] {
+                match diag.inspect(path, None, Some(INSPECT_TIMEOUT)).await {
+                    Ok(node) => tracing::info!(phase, elapsed, "PCAT_TRACE: {path}: {node}"),
+                    Err(err) => tracing::warn!(
+                        phase,
+                        error = err.as_ref() as &dyn std::error::Error,
+                        "PCAT_TRACE: {path} inspect failed"
+                    ),
+                }
             }
         }
         timer.sleep(SAMPLE_INTERVAL).await;

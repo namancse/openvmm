@@ -89,6 +89,7 @@ pub struct HypervisorBackedX86 {
     #[inspect(hex, with = "|&x| u64::from(x)")]
     pub(super) next_deliverability_notifications: HvDeliverabilityNotificationsRegister,
     stats: ProcessorStatsX86,
+    io_history: IoHistory,
     /// Fallback for hypervisors that don't support setting the startup suspend
     /// state explicitly via the internal activity register: send an INIT to
     /// VTL0 before running the VP to simulate setting startup suspend. Prefer
@@ -129,6 +130,81 @@ struct ProcessorStatsX86 {
     unrecoverable_exception: Counter,
     halt: Counter,
     exception_intercept: Counter,
+}
+
+const IO_HISTORY_LEN: usize = 32;
+const IO_PORT_SLOTS: usize = 32;
+
+/// Recent port I/O intercepts, kept so that a guest spinning on a device
+/// can be matched to the port and values it sees.
+#[derive(Default)]
+struct IoHistory {
+    next: usize,
+    records: [IoRecord; IO_HISTORY_LEN],
+    ports: [(u16, u64); IO_PORT_SLOTS],
+    other_ports: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct IoRecord {
+    rip: u64,
+    port: u16,
+    write: bool,
+    size: u8,
+    value: u32,
+}
+
+impl IoHistory {
+    fn record(&mut self, rip: u64, port: u16, write: bool, size: u8, value: u32) {
+        self.records[self.next % IO_HISTORY_LEN] = IoRecord {
+            rip,
+            port,
+            write,
+            size,
+            value,
+        };
+        self.next = self.next.wrapping_add(1);
+        match self
+            .ports
+            .iter_mut()
+            .find(|(p, count)| *p == port || *count == 0)
+        {
+            Some(slot) => *slot = (port, slot.1 + 1),
+            None => self.other_ports += 1,
+        }
+    }
+}
+
+impl Inspect for IoHistory {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let mut resp = req.respond();
+        resp.field("total", self.next)
+            .field("other_ports", self.other_ports);
+        let ports = self
+            .ports
+            .iter()
+            .filter(|(_, count)| *count != 0)
+            .map(|(port, count)| format!("{port:#x}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        resp.field("port_counts", ports);
+        let start = self.next.saturating_sub(IO_HISTORY_LEN);
+        let recent = (start..self.next)
+            .map(|i| {
+                let r = &self.records[i % IO_HISTORY_LEN];
+                format!(
+                    "{:#x}:{}{}:{:#x}={:#x}",
+                    r.rip,
+                    if r.write { "out" } else { "in" },
+                    r.size,
+                    r.port,
+                    r.value
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        resp.field("recent", recent);
+    }
 }
 
 pub struct MshvEmulationCache {
@@ -182,6 +258,7 @@ impl BackingPrivate for HypervisorBackedX86 {
             deliverability_notifications: Default::default(),
             next_deliverability_notifications: Default::default(),
             stats: Default::default(),
+            io_history: Default::default(),
             deferred_init: false,
         })
     }
@@ -746,15 +823,23 @@ impl<'a, 'b> InterceptHandler<'a, 'b> {
         } else {
             let next_rip = next_rip(&message.header);
             let access_size = message.access_info.access_size();
+            let write = message.header.intercept_access_type == HvInterceptAccessType::WRITE;
+            let port = message.port_number;
+            let rip = message.header.rip;
             virt_support_x86emu::emulate::emulate_io(
                 self.vp.vp_index(),
-                message.header.intercept_access_type == HvInterceptAccessType::WRITE,
-                message.port_number,
+                write,
+                port,
                 &mut self.vp.runner.cpu_context_mut().gps_no_rsp[protocol::RAX],
                 access_size,
                 dev,
             )
             .await;
+            let value = self.vp.runner.cpu_context().gps_no_rsp[protocol::RAX] as u32;
+            self.vp
+                .backing
+                .io_history
+                .record(rip, port, write, access_size, value);
             self.vp.set_rip(self.intercepted_vtl, next_rip);
             Ok(())
         }
@@ -2050,6 +2135,8 @@ mod save_restore {
                         deliverability_notifications: _,
                         next_deliverability_notifications: _,
                         stats: _,
+                        // Diagnostic history is not saved.
+                        io_history: _,
                         deferred_init,
                     },
                 // Currently only meaningful for CVMs
