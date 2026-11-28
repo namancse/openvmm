@@ -134,7 +134,7 @@ struct ProcessorStatsX86 {
 
 const IO_HISTORY_LEN: usize = 32;
 const IO_PORT_SLOTS: usize = 32;
-const WATCH_HISTORY_LEN: usize = 256;
+const WATCH_HISTORY_LEN: usize = 1024;
 /// Set in [`IoRecord::size`] for string or repeated I/O, whose data is not recorded.
 const IO_RECORD_STRING: u8 = 0x80;
 
@@ -143,7 +143,7 @@ const IO_RECORD_STRING: u8 = 0x80;
 fn is_watched_port(port: u16) -> bool {
     matches!(
         port,
-        0x20 | 0x21 | 0xa0 | 0xa1 | 0x40..=0x43 | 0x4d0 | 0x4d1
+        0x20 | 0x21 | 0x28 | 0xa0 | 0xa1 | 0x40..=0x43 | 0x4d0 | 0x4d1
     )
 }
 
@@ -161,6 +161,8 @@ struct IoHistory {
 
 #[derive(Default, Clone, Copy)]
 struct IoRecord {
+    /// Microseconds since the first recorded intercept in this process.
+    at_us: u64,
     rip: u64,
     port: u16,
     write: bool,
@@ -170,7 +172,13 @@ struct IoRecord {
 
 impl IoHistory {
     fn record(&mut self, rip: u64, port: u16, write: bool, size: u8, value: u32) {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let at_us = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros() as u64;
         let record = IoRecord {
+            at_us,
             rip,
             port,
             write,
@@ -231,7 +239,8 @@ impl std::fmt::Display for IoRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:#x}:{}{}{}:{:#x}={:#x}",
+            "{}us@{:#x}:{}{}{}:{:#x}={:#x}",
+            self.at_us,
             self.rip,
             if self.write { "out" } else { "in" },
             if self.size & IO_RECORD_STRING != 0 {

@@ -159,6 +159,107 @@ fn summarize_timer_list(text: &str) -> (String, bool) {
     (out, overdue)
 }
 
+/// Previous VTL2 CPU accounting, for computing per-sample deltas.
+#[derive(Default)]
+struct CpuSampler {
+    cpus: std::collections::HashMap<String, Vec<u64>>,
+    threads: std::collections::HashMap<String, u64>,
+}
+
+/// Logs how VTL2 CPUs spent the last sample interval and which VTL2 threads
+/// used them. VTL0 runs from the VTL2 idle loop in the default reentry mode,
+/// so a busy VTL2 CPU delays its VTL0 VP.
+async fn sample_vtl2_cpu(
+    diag: &OpenHclDiagHandler,
+    phase: &str,
+    elapsed: u64,
+    state: &mut CpuSampler,
+) {
+    let script = "cat /proc/stat; echo ===; for t in /proc/[0-9]*/task/[0-9]*; do \
+                  cat $t/stat 2>/dev/null; echo; done";
+    let output = match diag.run_vtl2_command("sh", ["-c", script]).await {
+        Ok(result) => result.stdout,
+        Err(err) => {
+            tracing::warn!(
+                phase,
+                elapsed,
+                error = err.as_ref() as &dyn std::error::Error,
+                "PCAT_TRACE: reading VTL2 CPU accounting failed"
+            );
+            return;
+        }
+    };
+    let (stat, tasks) = output.split_once("===").unwrap_or((&output, ""));
+
+    let mut cpus = Vec::new();
+    for line in stat.lines().filter(|l| l.starts_with("cpu")) {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let values: Vec<u64> = fields.filter_map(|v| v.parse().ok()).collect();
+        if values.len() < 7 {
+            continue;
+        }
+        if let Some(prev) = state.cpus.get(name) {
+            let delta: Vec<u64> = values
+                .iter()
+                .zip(prev)
+                .map(|(v, p)| v.saturating_sub(*p))
+                .collect();
+            // user nice system idle iowait irq softirq [steal ...]
+            cpus.push(format!(
+                "{name}: user={} sys={} idle={} irq={} softirq={}",
+                delta[0] + delta[1],
+                delta[2],
+                delta[3] + delta[4],
+                delta[5],
+                delta[6]
+            ));
+        }
+        state.cpus.insert(name.to_string(), values);
+    }
+
+    let mut per_cpu: std::collections::BTreeMap<u32, Vec<(u64, String)>> = Default::default();
+    for line in tasks.lines() {
+        let Some((head, rest)) = line.rsplit_once(')') else {
+            continue;
+        };
+        let Some((tid, comm)) = head.split_once(" (") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // Fields after the command: state is 0, utime 11, stime 12, processor 36.
+        let (Some(utime), Some(stime), Some(cpu)) = (
+            fields.get(11).and_then(|v| v.parse::<u64>().ok()),
+            fields.get(12).and_then(|v| v.parse::<u64>().ok()),
+            fields.get(36).and_then(|v| v.parse::<u32>().ok()),
+        ) else {
+            continue;
+        };
+        let total = utime + stime;
+        let prev = state.threads.insert(tid.to_string(), total);
+        let delta = total.saturating_sub(prev.unwrap_or(total));
+        if delta > 0 {
+            per_cpu
+                .entry(cpu)
+                .or_default()
+                .push((delta, format!("{comm}({tid})={delta}")));
+        }
+    }
+    let mut busiest = Vec::new();
+    for (cpu, mut threads) in per_cpu {
+        threads.sort_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<_> = threads.into_iter().take(4).map(|(_, s)| s).collect();
+        busiest.push(format!("cpu{cpu}: {}", top.join(" ")));
+    }
+    tracing::info!(
+        phase,
+        elapsed,
+        "PCAT_TRACE: vtl2 cpu ticks {} | threads {}",
+        cpus.join(" | "),
+        busiest.join(" | ")
+    );
+}
+
 async fn sample_vtl2_timers(diag: &OpenHclDiagHandler, phase: &str, elapsed: u64) {
     match diag.run_vtl2_command("cat", ["/proc/timer_list"]).await {
         Ok(result) => {
@@ -190,6 +291,7 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
     let mut last_progress = String::new();
     let mut stalled = 0;
     let mut dumped_memory = false;
+    let mut cpu_sampler = CpuSampler::default();
     loop {
         let elapsed = start.elapsed().as_secs();
         let vps = match diag
@@ -266,6 +368,7 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
         }
 
         sample_vtl2_timers(diag, phase, elapsed).await;
+        sample_vtl2_cpu(diag, phase, elapsed, &mut cpu_sampler).await;
 
         tracing::info!(
             phase,
