@@ -187,7 +187,11 @@ impl InspectMut for IdeDevice {
         req.respond()
             .field_mut("primary", &mut self.channels[0])
             .field_mut("secondary", &mut self.channels[1])
-            .field("bus_master_state", &self.bus_master_state);
+            .field("bus_master_state", &self.bus_master_state)
+            .field(
+                "vtl0_low_memory",
+                inspect_low_memory(&self.channels[0].guest_memory),
+            );
     }
 }
 
@@ -219,6 +223,127 @@ struct EnlightenedHddWrite {
 enum EnlightenedWrite {
     Hard(#[inspect(rename = "write")] EnlightenedHddWrite),
     Optical(#[inspect(rename = "write")] EnlightenedCdWrite),
+}
+
+const EINT13_HISTORY_LEN: usize = 64;
+
+/// Recent enlightened INT13 disk commands, kept so that a hung PCAT boot can
+/// be correlated with the last BIOS disk accesses.
+#[derive(Debug)]
+struct Eint13History {
+    start: std::time::Instant,
+    total: u64,
+    errors: u64,
+    ignored: u64,
+    records: std::collections::VecDeque<Eint13Record>,
+}
+
+#[derive(Debug, Inspect)]
+struct Eint13Record {
+    seq: u64,
+    #[inspect(hex)]
+    command: u8,
+    #[inspect(hex)]
+    lba: u64,
+    block_count: u16,
+    #[inspect(hex)]
+    prd_table: u32,
+    #[inspect(hex)]
+    packet_gpa: u64,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    #[inspect(hex)]
+    status: Option<u8>,
+}
+
+impl Eint13History {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            total: 0,
+            errors: 0,
+            ignored: 0,
+            records: std::collections::VecDeque::with_capacity(EINT13_HISTORY_LEN),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn start(&mut self, command: u8, lba: u64, block_count: u16, prd_table: u32, gpa: u64) {
+        if self.records.len() == EINT13_HISTORY_LEN {
+            self.records.pop_front();
+        }
+        let start_ms = self.now_ms();
+        self.records.push_back(Eint13Record {
+            seq: self.total,
+            command,
+            lba,
+            block_count,
+            prd_table,
+            packet_gpa: gpa,
+            start_ms,
+            end_ms: None,
+            status: None,
+        });
+        self.total += 1;
+    }
+
+    fn complete(&mut self, status: Status) {
+        if status.err() {
+            self.errors += 1;
+        }
+        let end_ms = self.now_ms();
+        if let Some(record) = self.records.back_mut() {
+            record.end_ms = Some(end_ms);
+            record.status = Some(status.into_bits());
+        }
+    }
+}
+
+impl Inspect for Eint13History {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let mut resp = req.respond();
+        resp.field("now_ms", self.now_ms())
+            .field("total", self.total)
+            .field("errors", self.errors)
+            .field("ignored", self.ignored);
+        for record in &self.records {
+            resp.field(&record.seq.to_string(), record);
+        }
+    }
+}
+
+/// Hashes VTL0 low memory as seen by this paravisor so a hung PCAT boot can
+/// be compared against the boot files on disk.
+fn inspect_low_memory(guest_memory: &GuestMemory) -> impl '_ + Inspect {
+    inspect::adhoc(move |req| {
+        const PAGE: usize = 4096;
+        const STUB: std::ops::Range<u64> = 0x20800..0x20900;
+        let mut resp = req.respond();
+        let mut page = vec![0u8; PAGE];
+        let mut hashes = String::new();
+        for index in 0..256u64 {
+            let hash = match guest_memory.read_at(index * PAGE as u64, &mut page) {
+                Ok(()) => page.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+                    (hash ^ *byte as u64).wrapping_mul(0x100000001b3)
+                }),
+                Err(_) => 0,
+            };
+            if index != 0 {
+                hashes.push(' ');
+            }
+            hashes.push_str(&format!("{hash:016x}"));
+        }
+        let mut stub = vec![0u8; (STUB.end - STUB.start) as usize];
+        let stub = match guest_memory.read_at(STUB.start, &mut stub) {
+            Ok(()) => stub.iter().map(|byte| format!("{byte:02x}")).collect(),
+            Err(err) => format!("error: {err}"),
+        };
+        resp.field("fnv1a64_4k_pages_0_to_1m", hashes)
+            .field("bytes_0x20800_to_0x20900", stub);
+    })
 }
 
 #[derive(Debug, Error)]
@@ -428,8 +553,16 @@ impl Channel {
                 | IdeCommand::WRITE_DMA_FUA_EXT
         ) {
             tracelimit::warn_ratelimited!(?cmd, "ignoring non-DMA command in enlightened path");
+            self.eint13_history.ignored += 1;
             return IoResult::Ok;
         }
+        self.eint13_history.start(
+            cmd.0,
+            lba48,
+            eint13_cmd.block_count,
+            eint13_cmd.data_buffer,
+            guest_address,
+        );
 
         // Write out the PRD register for the bus master
         self.write_bus_master_reg(
@@ -641,6 +774,7 @@ impl Channel {
         // Clear the pending interrupt and read status.
         let status = self.read_drive_register(DriveRegister::StatusCmd, bus_master_state);
         let status = Status::from_bits(status);
+        self.eint13_history.complete(status);
 
         if status.err() {
             // If there was an error, copy back the status into the enlightened INT13 command in
@@ -1120,6 +1254,7 @@ struct Channel {
     state: ChannelState,
     bus_master_state: ChannelBusMasterState,
     enlightened_write: Option<EnlightenedWrite>,
+    eint13_history: Eint13History,
     guest_memory: GuestMemory,
     #[inspect(skip)]
     channel: u8,
@@ -1177,6 +1312,7 @@ impl Channel {
             state: ChannelState::default(),
             bus_master_state: ChannelBusMasterState::default(),
             enlightened_write: None,
+            eint13_history: Eint13History::new(),
             guest_memory,
             channel: channel_number,
         })
@@ -2414,6 +2550,15 @@ mod tests {
             .read_at(data_gpa.into(), &mut buffer)
             .unwrap();
         assert_eq!(buffer, file_contents.as_bytes()[..buffer.len()]);
+
+        if drive_type == DriveType::Hard {
+            let history = &ide_device.channels[0].eint13_history;
+            assert_eq!(history.total, 1);
+            assert_eq!(history.errors, 0);
+            let record = history.records.back().unwrap();
+            assert_eq!(record.packet_gpa, 0);
+            assert!(record.end_ms.is_some());
+        }
     }
 
     // Command: READ SECTOR(S) - enlightened
