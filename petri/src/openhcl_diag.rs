@@ -34,7 +34,8 @@ impl OpenHclDiagHandler {
         self.0.wait_for_server().await
     }
 
-    pub(crate) async fn run_vtl2_command(
+    /// Runs a command in VTL2 and collects its output.
+    pub async fn run_vtl2_command(
         &self,
         command: impl AsRef<str>,
         args: impl IntoIterator<Item = impl AsRef<str>>,

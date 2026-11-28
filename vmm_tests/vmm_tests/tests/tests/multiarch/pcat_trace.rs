@@ -1,12 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Hyper-V PCAT boot tests that periodically sample OpenHCL inspect state.
+//! Hyper-V OpenHCL boot tests that periodically sample OpenHCL state.
 //!
 //! These match the plain boot and reboot tests, but log VP registers, VP exit
-//! counters, and enlightened INT13 disk commands every few seconds. When the
-//! guest stops making progress, they also log VTL0 low memory as seen by
-//! OpenHCL so that a hung boot loader can be compared with its file on disk.
+//! counters, VTL2 hrtimer state, and (for PCAT) enlightened INT13 disk
+//! commands every few seconds. When the guest stops making progress, the PCAT
+//! variants also log VTL0 low memory as seen by OpenHCL so that a hung boot
+//! loader can be compared with its file on disk.
 
 use anyhow::Context;
 use futures::future::Either;
@@ -24,6 +25,9 @@ use vmm_test_macros::vmm_test;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STALLED_SAMPLES: u32 = 3;
+/// A queued hrtimer this far past its expiry means the clock event device
+/// was not programmed for it.
+const OVERDUE_NS: i64 = 20_000_000;
 
 fn lookup<'a>(node: &'a Node, path: &str) -> Option<&'a Node> {
     path.split('/').try_fold(node, |node, name| match node {
@@ -46,7 +50,7 @@ fn vp_summary(vps: &Node, vp: &str) -> String {
     format!(
         "vp{vp}: state={} mp={} rip={} cs={}/{} cr0={} cr3={} cr4={} efer={} rflags={} \
          io_port={} mmio={} msr={} cpuid={} halt={} int_deliverable={} hypercall={} \
-         exception={} vtl_transitions={} spurious={}",
+         exception={} vtl_transitions={} spurious={} kernel_returns={}",
         value(vps, &format!("{vp}/state")),
         value(vps, &format!("{vp}/vtl0/activity/mp_state")),
         reg("rip"),
@@ -67,11 +71,119 @@ fn vp_summary(vps: &Node, vp: &str) -> String {
         stat("exception_intercept"),
         value(vps, &format!("{vp}/stats/vtl_transitions")),
         value(vps, &format!("{vp}/stats/spurious_exits")),
+        value(vps, &format!("{vp}/kernel_returns")),
     )
 }
 
+#[derive(Default)]
+struct CpuTimers {
+    expires_next: String,
+    next_event: String,
+    nr_events: String,
+    nr_hangs: String,
+    /// The most overdue queued hrtimer, from the "[in A to B nsecs]" field.
+    min_in_ns: Option<i64>,
+    overdue: u32,
+}
+
+/// Summarizes `/proc/timer_list` per CPU.
+fn summarize_timer_list(text: &str) -> (String, bool) {
+    let mut now = String::new();
+    let mut cpus: Vec<CpuTimers> = Vec::new();
+    let mut cpu: Option<usize> = None;
+    let mut device_cpu: Option<usize> = None;
+    let field = |line: &str| line.split(':').nth(1).unwrap_or("").trim().to_string();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("now at ") {
+            now = rest.trim_end_matches(" nsecs").to_string();
+        } else if let Some(n) = trimmed.strip_prefix("cpu: ") {
+            cpu = n.trim().parse().ok();
+            device_cpu = None;
+            if let Some(n) = cpu {
+                if cpus.len() <= n {
+                    cpus.resize_with(n + 1, Default::default);
+                }
+            }
+        } else if let Some(n) = trimmed.strip_prefix("Per CPU device: ") {
+            device_cpu = n.trim().parse().ok();
+            cpu = None;
+        } else if trimmed.starts_with("Broadcast device") || trimmed.starts_with("Tick Device") {
+            if trimmed.starts_with("Broadcast device") {
+                device_cpu = None;
+            }
+            cpu = None;
+        } else if let Some(n) = device_cpu {
+            if trimmed.starts_with("next_event:") {
+                if let Some(c) = cpus.get_mut(n) {
+                    c.next_event = field(trimmed).trim_end_matches(" nsecs").to_string();
+                }
+            }
+        } else if let Some(c) = cpu.and_then(|n| cpus.get_mut(n)) {
+            if trimmed.starts_with(".expires_next") {
+                c.expires_next = field(trimmed).trim_end_matches(" nsecs").to_string();
+            } else if trimmed.starts_with(".nr_events") {
+                c.nr_events = field(trimmed);
+            } else if trimmed.starts_with(".nr_hangs") {
+                c.nr_hangs = field(trimmed);
+            } else if let Some(pos) = trimmed.find("[in ") {
+                // "[in A to B nsecs]": B is the latest acceptable expiry.
+                let latest = trimmed[pos + 4..]
+                    .split(" to ")
+                    .nth(1)
+                    .and_then(|s| s.split(' ').next())
+                    .and_then(|s| s.parse::<i64>().ok());
+                if let Some(latest) = latest {
+                    c.min_in_ns = Some(c.min_in_ns.map_or(latest, |m| m.min(latest)));
+                    if latest < -OVERDUE_NS {
+                        c.overdue += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut out = format!("now={now}");
+    let mut overdue = false;
+    for (n, c) in cpus.iter().enumerate() {
+        overdue |= c.overdue != 0;
+        out.push_str(&format!(
+            " | cpu{n}: expires_next={} next_event={} events={} hangs={} min_in_ns={} overdue={}",
+            c.expires_next,
+            c.next_event,
+            c.nr_events,
+            c.nr_hangs,
+            c.min_in_ns.map_or("-".to_string(), |v| v.to_string()),
+            c.overdue,
+        ));
+    }
+    (out, overdue)
+}
+
+async fn sample_vtl2_timers(diag: &OpenHclDiagHandler, phase: &str, elapsed: u64) {
+    match diag.run_vtl2_command("cat", ["/proc/timer_list"]).await {
+        Ok(result) => {
+            let (summary, overdue) = summarize_timer_list(&result.stdout);
+            tracing::info!(phase, elapsed, overdue, "PCAT_TRACE: vtl2 timers {summary}");
+            if overdue {
+                tracing::warn!(
+                    phase,
+                    elapsed,
+                    "PCAT_TRACE: overdue VTL2 hrtimer; full timer_list:\n{}",
+                    result.stdout
+                );
+            }
+        }
+        Err(err) => tracing::warn!(
+            phase,
+            elapsed,
+            error = err.as_ref() as &dyn std::error::Error,
+            "PCAT_TRACE: reading VTL2 timer_list failed"
+        ),
+    }
+}
+
 /// Samples OpenHCL state until dropped.
-async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str) {
+async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, pcat: bool) {
     let start = Instant::now();
     let mut timer = PolledTimer::new(driver);
     let mut last_seq: Option<u64> = None;
@@ -80,100 +192,104 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str) 
     let mut dumped_memory = false;
     loop {
         let elapsed = start.elapsed().as_secs();
-        let vps = diag
+        let vps = match diag
             .inspect("vm/partition/vp", None, Some(INSPECT_TIMEOUT))
-            .await;
-        let ide = diag
-            .inspect("vm/ide/primary/eint13_history", None, Some(INSPECT_TIMEOUT))
-            .await;
-        match (&vps, &ide) {
-            (Ok(vps), Ok(ide)) => {
-                let total: u64 = value(ide, "total").parse().unwrap_or(0);
-                tracing::info!(
+            .await
+        {
+            Ok(vps) => vps,
+            Err(err) => {
+                tracing::warn!(
                     phase,
                     elapsed,
-                    "PCAT_TRACE: {} | {} | eint13 total={} errors={} ignored={} now_ms={}",
-                    vp_summary(vps, "0"),
-                    vp_summary(vps, "1"),
-                    total,
-                    value(ide, "errors"),
-                    value(ide, "ignored"),
-                    value(ide, "now_ms"),
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "PCAT_TRACE: VP inspect failed"
                 );
-                if let Node::Dir(entries) = ide {
-                    for entry in entries {
-                        let Ok(seq) = entry.name.parse::<u64>() else {
-                            continue;
-                        };
-                        if last_seq.is_some_and(|last| seq <= last) {
-                            continue;
-                        }
-                        let record = &entry.node;
-                        tracing::info!(
-                            phase,
-                            "PCAT_TRACE: eint13 seq={seq} cmd={} lba={} blocks={} prd={} \
-                             packet={} start_ms={} end_ms={} status={}",
-                            value(record, "command"),
-                            value(record, "lba"),
-                            value(record, "block_count"),
-                            value(record, "prd_table"),
-                            value(record, "packet_gpa"),
-                            value(record, "start_ms"),
-                            value(record, "end_ms"),
-                            value(record, "status"),
-                        );
-                    }
-                }
-                if total > 0 {
-                    last_seq = Some(total - 1);
-                }
-
-                let progress = format!(
-                    "{} {} {} {}",
-                    value(vps, "0/vtl0/registers/rip"),
-                    value(vps, "0/vtl0/registers/cs/base"),
-                    value(vps, "0/backing/stats/io_port"),
-                    total
-                );
-                if progress == last_progress {
-                    stalled += 1;
-                } else {
-                    stalled = 0;
-                    last_progress = progress;
-                }
-                if stalled >= STALLED_SAMPLES && !dumped_memory {
-                    dumped_memory = true;
-                    match diag
-                        .inspect("vm/ide/vtl0_low_memory", None, Some(INSPECT_TIMEOUT))
-                        .await
-                    {
-                        Ok(memory) => tracing::info!(
-                            phase,
-                            elapsed,
-                            "PCAT_TRACE: no VP0 or disk progress; low memory pages={} stub={}",
-                            value(&memory, "fnv1a64_4k_pages_0_to_1m"),
-                            value(&memory, "bytes_0x20800_to_0x20900"),
-                        ),
-                        Err(err) => tracing::warn!(
-                            phase,
-                            error = err.as_ref() as &dyn std::error::Error,
-                            "PCAT_TRACE: low memory inspect failed"
-                        ),
-                    }
-                }
+                timer.sleep(SAMPLE_INTERVAL).await;
+                continue;
             }
-            _ => {
-                for err in [vps.as_ref().err(), ide.as_ref().err()]
-                    .into_iter()
-                    .flatten()
-                {
-                    tracing::warn!(
-                        phase,
-                        elapsed,
-                        error = err.as_ref() as &dyn std::error::Error,
-                        "PCAT_TRACE: inspect failed"
-                    );
+        };
+        let ide = if pcat {
+            diag.inspect("vm/ide/primary/eint13_history", None, Some(INSPECT_TIMEOUT))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let total: u64 = ide
+            .as_ref()
+            .map_or(0, |ide| value(ide, "total").parse().unwrap_or(0));
+        tracing::info!(
+            phase,
+            elapsed,
+            "PCAT_TRACE: {} | {} | eint13 total={} errors={} ignored={} now_ms={}",
+            vp_summary(&vps, "0"),
+            vp_summary(&vps, "1"),
+            total,
+            ide.as_ref().map_or("-".into(), |ide| value(ide, "errors")),
+            ide.as_ref().map_or("-".into(), |ide| value(ide, "ignored")),
+            ide.as_ref().map_or("-".into(), |ide| value(ide, "now_ms")),
+        );
+        if let Some(Node::Dir(entries)) = &ide {
+            for entry in entries {
+                let Ok(seq) = entry.name.parse::<u64>() else {
+                    continue;
+                };
+                if last_seq.is_some_and(|last| seq <= last) {
+                    continue;
                 }
+                let record = &entry.node;
+                tracing::info!(
+                    phase,
+                    "PCAT_TRACE: eint13 seq={seq} cmd={} lba={} blocks={} prd={} \
+                     packet={} start_ms={} end_ms={} status={}",
+                    value(record, "command"),
+                    value(record, "lba"),
+                    value(record, "block_count"),
+                    value(record, "prd_table"),
+                    value(record, "packet_gpa"),
+                    value(record, "start_ms"),
+                    value(record, "end_ms"),
+                    value(record, "status"),
+                );
+            }
+        }
+        if total > 0 {
+            last_seq = Some(total - 1);
+        }
+
+        sample_vtl2_timers(diag, phase, elapsed).await;
+
+        let progress = format!(
+            "{} {} {} {}",
+            value(&vps, "0/vtl0/registers/rip"),
+            value(&vps, "0/vtl0/registers/cs/base"),
+            value(&vps, "0/backing/stats/io_port"),
+            total
+        );
+        if progress == last_progress {
+            stalled += 1;
+        } else {
+            stalled = 0;
+            last_progress = progress;
+        }
+        if pcat && stalled >= STALLED_SAMPLES && !dumped_memory {
+            dumped_memory = true;
+            match diag
+                .inspect("vm/ide/vtl0_low_memory", None, Some(INSPECT_TIMEOUT))
+                .await
+            {
+                Ok(memory) => tracing::info!(
+                    phase,
+                    elapsed,
+                    "PCAT_TRACE: no VP0 or disk progress; low memory pages={} stub={}",
+                    value(&memory, "fnv1a64_4k_pages_0_to_1m"),
+                    value(&memory, "bytes_0x20800_to_0x20900"),
+                ),
+                Err(err) => tracing::warn!(
+                    phase,
+                    error = err.as_ref() as &dyn std::error::Error,
+                    "PCAT_TRACE: low memory inspect failed"
+                ),
             }
         }
         timer.sleep(SAMPLE_INTERVAL).await;
@@ -185,9 +301,10 @@ async fn traced<R>(
     driver: &DefaultDriver,
     diag: &OpenHclDiagHandler,
     phase: &str,
+    pcat: bool,
     fut: impl Future<Output = anyhow::Result<R>>,
 ) -> anyhow::Result<R> {
-    let sampler = std::pin::pin!(sample(driver, diag, phase));
+    let sampler = std::pin::pin!(sample(driver, diag, phase, pcat));
     let fut = std::pin::pin!(fut);
     match futures::future::select(fut, sampler).await {
         Either::Left((result, _)) => result,
@@ -195,7 +312,28 @@ async fn traced<R>(
     }
 }
 
-/// Same as the `boot` test, while tracing VP and disk progress.
+async fn traced_boot<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    driver: &DefaultDriver,
+    pcat: bool,
+    reboots: usize,
+) -> anyhow::Result<()> {
+    let mut vm = config.run_without_agent().await?;
+    let diag = vm.backend().openhcl_diag().context("no OpenHCL diag")?;
+    let mut agent = traced(driver, &diag, "boot", pcat, vm.wait_for_agent()).await?;
+    for n in 0..reboots {
+        agent.ping().await?;
+        agent.reboot().await?;
+        let phase = format!("reboot{n}");
+        agent = traced(driver, &diag, &phase, pcat, vm.wait_for_reset()).await?;
+    }
+    agent.ping().await?;
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// Same as the `boot` test, while tracing VP, VTL2 timer, and disk progress.
 #[vmm_test(
     hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
     hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
@@ -205,15 +343,10 @@ async fn boot_pcat_trace<T: PetriVmmBackend>(
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
-    let mut vm = config.run_without_agent().await?;
-    let diag = vm.backend().openhcl_diag().context("no OpenHCL diag")?;
-    let agent = traced(&driver, &diag, "boot", vm.wait_for_agent()).await?;
-    agent.power_off().await?;
-    vm.wait_for_clean_teardown().await?;
-    Ok(())
+    traced_boot(config, &driver, true, 0).await
 }
 
-/// Same as the `reboot` test, while tracing VP and disk progress.
+/// Same as the `reboot` test, while tracing VP, VTL2 timer, and disk progress.
 #[vmm_test(
     hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
     hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
@@ -223,14 +356,25 @@ async fn reboot_pcat_trace<T: PetriVmmBackend>(
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
-    let mut vm = config.run_without_agent().await?;
-    let diag = vm.backend().openhcl_diag().context("no OpenHCL diag")?;
-    let agent = traced(&driver, &diag, "boot", vm.wait_for_agent()).await?;
-    agent.ping().await?;
-    agent.reboot().await?;
-    let agent = traced(&driver, &diag, "reboot", vm.wait_for_reset()).await?;
-    agent.ping().await?;
-    agent.power_off().await?;
-    vm.wait_for_clean_teardown().await?;
-    Ok(())
+    traced_boot(config, &driver, true, 1).await
+}
+
+/// SNP Windows boot while tracing VP and VTL2 timer state.
+#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
+async fn boot_snp_trace<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(config, &driver, false, 0).await
+}
+
+/// SNP Windows boot and two reboots while tracing VP and VTL2 timer state.
+#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
+async fn reboot_snp_trace<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    traced_boot(config, &driver, false, 2).await
 }
