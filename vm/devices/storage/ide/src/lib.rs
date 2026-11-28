@@ -191,6 +191,13 @@ impl InspectMut for IdeDevice {
             .field(
                 "vtl0_low_memory",
                 inspect_low_memory(&self.channels[0].guest_memory),
+            )
+            .field(
+                "vtl0_low_memory_dma",
+                inspect_low_memory_dma(
+                    &self.channels[0].low_memory_dma,
+                    &self.channels[0].guest_memory,
+                ),
             );
     }
 }
@@ -350,6 +357,89 @@ fn inspect_low_memory(guest_memory: &GuestMemory) -> impl '_ + Inspect {
         resp.field("fnv1a64_4k_pages_0_to_1m", hashes)
             .field("bytes_0x20800_to_0x20900", stub)
             .field("bytes_0xfef80_to_0xff080", bios);
+    })
+}
+
+fn page_hash(guest_memory: &GuestMemory, page: u64, buf: &mut [u8; 4096]) -> Option<u64> {
+    guest_memory.read_at(page * 4096, buf).ok()?;
+    Some(buf.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ *byte as u64).wrapping_mul(0x100000001b3)
+    }))
+}
+
+/// For each page below 1MB, the last enlightened INT13 command whose DMA
+/// wrote it and the page hash right after that write. Comparing this with
+/// the current contents shows whether loaded data changed afterwards, and
+/// which pages a load never reached.
+struct LowMemoryDma {
+    pages: Box<[Option<(u64, u64)>; 256]>,
+}
+
+impl Debug for LowMemoryDma {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LowMemoryDma").finish()
+    }
+}
+
+impl LowMemoryDma {
+    fn new() -> Self {
+        Self {
+            pages: Box::new([None; 256]),
+        }
+    }
+
+    fn record(&mut self, guest_memory: &GuestMemory, seq: u64, gpa: u64, len: u64) {
+        if len == 0 || gpa >= 0x100000 {
+            return;
+        }
+        let mut buf = [0; 4096];
+        let end = (gpa + len).min(0x100000);
+        for page in gpa / 4096..end.div_ceil(4096) {
+            if let Some(hash) = page_hash(guest_memory, page, &mut buf) {
+                self.pages[page as usize] = Some((seq, hash));
+            }
+        }
+    }
+}
+
+fn inspect_low_memory_dma<'a>(
+    dma: &'a LowMemoryDma,
+    guest_memory: &'a GuestMemory,
+) -> impl 'a + Inspect {
+    inspect::adhoc(move |req| {
+        let mut buf = [0; 4096];
+        let mut changed = String::new();
+        let mut written = 0;
+        let mut dumped = Vec::new();
+        for (page, entry) in dma.pages.iter().enumerate() {
+            let Some((seq, hash)) = entry else {
+                continue;
+            };
+            written += 1;
+            let now = page_hash(guest_memory, page as u64, &mut buf);
+            if now != Some(*hash) {
+                changed.push_str(&format!("{:#x}@{seq} ", page * 4096));
+                if (0x20..0x90).contains(&page) && dumped.len() < 2 {
+                    let bytes: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                    dumped.push((format!("bytes_{:#x}", page * 4096), bytes));
+                }
+            }
+        }
+        let never = dma
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_none())
+            .map(|(page, _)| format!("{:#x}", page * 4096))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut resp = req.respond();
+        resp.field("written_pages", written)
+            .field("changed_since_dma", changed)
+            .field("never_dma_written", never);
+        for (name, bytes) in dumped {
+            resp.field(&name, bytes);
+        }
     })
 }
 
@@ -907,6 +997,7 @@ impl Channel {
             }
         };
 
+        let dma_io_type = self.bus_master_state.dma_io_type();
         let Some(dma) = &mut self.bus_master_state.dma_state else {
             return;
         };
@@ -986,6 +1077,14 @@ impl Channel {
                     "dma transfer memory access error"
                 );
                 return;
+            }
+            if dma_io_type == DmaType::Write {
+                self.low_memory_dma.record(
+                    &self.guest_memory,
+                    self.eint13_history.total.wrapping_sub(1),
+                    dma.transfer_base_addr,
+                    bytes_to_transfer.into(),
+                );
             }
 
             dma_avail -= bytes_to_transfer;
@@ -1262,6 +1361,8 @@ struct Channel {
     bus_master_state: ChannelBusMasterState,
     enlightened_write: Option<EnlightenedWrite>,
     eint13_history: Eint13History,
+    #[inspect(skip)]
+    low_memory_dma: LowMemoryDma,
     guest_memory: GuestMemory,
     #[inspect(skip)]
     channel: u8,
@@ -1320,6 +1421,7 @@ impl Channel {
             bus_master_state: ChannelBusMasterState::default(),
             enlightened_write: None,
             eint13_history: Eint13History::new(),
+            low_memory_dma: LowMemoryDma::new(),
             guest_memory,
             channel: channel_number,
         })
@@ -1330,6 +1432,7 @@ impl Channel {
         self.interrupt.set_level(false);
         self.state = ChannelState::default();
         self.bus_master_state = ChannelBusMasterState::default();
+        self.low_memory_dma = LowMemoryDma::new();
         for drive in self.drives.iter_mut().flatten() {
             drive.reset();
         }
@@ -2565,6 +2668,11 @@ mod tests {
             let record = history.records.back().unwrap();
             assert_eq!(record.packet_gpa, 0);
             assert!(record.end_ms.is_some());
+            let dma = &ide_device.channels[0].low_memory_dma;
+            assert_eq!(
+                dma.pages[data_gpa as usize / 4096].map(|(seq, _)| seq),
+                Some(0)
+            );
         }
     }
 

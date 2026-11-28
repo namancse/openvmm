@@ -39,6 +39,9 @@ use vmm_test_macros::vmm_test_with;
 
 /// Test for the Windows DirectIO (`-net dio`) network backend.
 mod dio_nic;
+/// Hyper-V OpenHCL boot tests that sample VP and VTL2 timer state.
+#[cfg(windows)]
+mod boot_trace;
 /// Guest hibernation and OpenHCL hibernate token tests.
 mod hibernate;
 /// Nested-virtualization test: Hyper-V role + DDA inside an OpenVMM guest.
@@ -56,9 +59,6 @@ mod netvsc_bindings;
 mod numa;
 /// Servicing tests.
 mod openhcl_servicing;
-/// Hyper-V PCAT boot tests that sample VP and IDE state while booting.
-#[cfg(windows)]
-mod pcat_trace;
 /// PCIe emulation tests.
 mod pcie;
 /// Filesystem operations through the virtio-9p Linux client.

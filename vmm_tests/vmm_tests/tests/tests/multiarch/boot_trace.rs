@@ -302,7 +302,13 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
                     "PCAT_TRACE: low memory inspect failed"
                 ),
             }
-            for path in ["vm/pit", "vm/piix4-rtc", "vm/pic", "vm/vmtime"] {
+            for path in [
+                "vm/ide/vtl0_low_memory_dma",
+                "vm/pit",
+                "vm/piix4-rtc",
+                "vm/pic",
+                "vm/vmtime",
+            ] {
                 match diag.inspect(path, None, Some(INSPECT_TIMEOUT)).await {
                     Ok(node) => tracing::info!(phase, elapsed, "PCAT_TRACE: {path}: {node}"),
                     Err(err) => tracing::warn!(
