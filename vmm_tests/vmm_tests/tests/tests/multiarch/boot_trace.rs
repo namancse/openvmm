@@ -292,6 +292,8 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
     let mut stalled = 0;
     let mut dumped_memory = false;
     let mut cpu_sampler = CpuSampler::default();
+    let mut logged_startup = false;
+    let mut last_kernel_returns = 0;
     loop {
         let elapsed = start.elapsed().as_secs();
         let vps = match diag
@@ -370,6 +372,26 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
         sample_vtl2_timers(diag, phase, elapsed).await;
         sample_vtl2_cpu(diag, phase, elapsed, &mut cpu_sampler).await;
 
+        // A new OpenHCL instance (after a guest reset) restarts its counters.
+        let kernel_returns: u64 = value(&vps, "0/kernel_returns").parse().unwrap_or(0);
+        if kernel_returns < last_kernel_returns {
+            logged_startup = false;
+        }
+        last_kernel_returns = kernel_returns;
+        if !logged_startup {
+            logged_startup = true;
+            for vp in ["0", "1"] {
+                tracing::info!(
+                    phase,
+                    elapsed,
+                    "PCAT_TRACE: vp{vp} startup runs total={} first={} | first io={} | watched={}",
+                    value(&vps, &format!("{vp}/backing/run_history/total")),
+                    value(&vps, &format!("{vp}/backing/run_history/first")),
+                    value(&vps, &format!("{vp}/backing/io_history/first")),
+                    value(&vps, &format!("{vp}/backing/io_history/watched")),
+                );
+            }
+        }
         tracing::info!(
             phase,
             elapsed,

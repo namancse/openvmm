@@ -90,6 +90,7 @@ pub struct HypervisorBackedX86 {
     pub(super) next_deliverability_notifications: HvDeliverabilityNotificationsRegister,
     stats: ProcessorStatsX86,
     io_history: IoHistory,
+    run_history: RunHistory,
     /// Fallback for hypervisors that don't support setting the startup suspend
     /// state explicitly via the internal activity register: send an INIT to
     /// VTL0 before running the VP to simulate setting startup suspend. Prefer
@@ -133,6 +134,56 @@ struct ProcessorStatsX86 {
 }
 
 const IO_HISTORY_LEN: usize = 32;
+const FIRST_IO_LEN: usize = 32;
+const RUN_HISTORY_LEN: usize = 64;
+
+/// Microseconds since the first diagnostic event recorded in this process.
+fn trace_now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+/// The first run ioctl calls of a VP, kept to show when and for how long its
+/// VTL2 thread entered the lower VTL during firmware startup.
+#[derive(Default)]
+struct RunHistory {
+    total: u64,
+    records: Vec<(u64, u64, bool, u32, u64)>,
+}
+
+impl RunHistory {
+    fn record(&mut self, start_us: u64, intercepted: bool, message_type: u32, rip: u64) {
+        self.total += 1;
+        if self.records.len() < RUN_HISTORY_LEN {
+            let duration = trace_now_us().saturating_sub(start_us);
+            self.records
+                .push((start_us, duration, intercepted, message_type, rip));
+        }
+    }
+}
+
+impl Inspect for RunHistory {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let runs = self
+            .records
+            .iter()
+            .map(|(start, duration, intercepted, typ, rip)| {
+                if *intercepted {
+                    format!("{start}us+{duration}us:{typ:#x}@{rip:#x}")
+                } else {
+                    format!("{start}us+{duration}us:none")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        req.respond()
+            .field("total", self.total)
+            .field("first", runs);
+    }
+}
 const IO_PORT_SLOTS: usize = 32;
 const WATCH_HISTORY_LEN: usize = 1024;
 /// Set in [`IoRecord::size`] for string or repeated I/O, whose data is not recorded.
@@ -157,6 +208,7 @@ struct IoHistory {
     other_ports: u64,
     watched: Vec<IoRecord>,
     watched_dropped: u64,
+    first: Vec<IoRecord>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -172,11 +224,7 @@ struct IoRecord {
 
 impl IoHistory {
     fn record(&mut self, rip: u64, port: u16, write: bool, size: u8, value: u32) {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let at_us = START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_micros() as u64;
+        let at_us = trace_now_us();
         let record = IoRecord {
             at_us,
             rip,
@@ -186,6 +234,9 @@ impl IoHistory {
             value,
         };
         self.records[self.next % IO_HISTORY_LEN] = record;
+        if self.first.len() < FIRST_IO_LEN {
+            self.first.push(record);
+        }
         self.next = self.next.wrapping_add(1);
         if is_watched_port(port) {
             if self.watched.len() < WATCH_HISTORY_LEN {
@@ -232,6 +283,13 @@ impl Inspect for IoHistory {
             .join(" ");
         resp.field("watched", watched)
             .field("watched_dropped", self.watched_dropped);
+        let first = self
+            .first
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        resp.field("first", first);
     }
 }
 
@@ -307,6 +365,7 @@ impl BackingPrivate for HypervisorBackedX86 {
             next_deliverability_notifications: Default::default(),
             stats: Default::default(),
             io_history: Default::default(),
+            run_history: Default::default(),
             deferred_init: false,
         })
     }
@@ -413,9 +472,27 @@ impl BackingPrivate for HypervisorBackedX86 {
             .map_err(|e| dev.fatal_error(ioctl::Error::Sidecar(e).into()))?
         } else {
             this.unlock_tlb_lock(Vtl::Vtl2);
-            this.runner
+            let start = trace_now_us();
+            let intercepted = this
+                .runner
                 .run()
-                .map_err(|e| dev.fatal_error(MshvRunVpError(e).into()))?
+                .map_err(|e| dev.fatal_error(MshvRunVpError(e).into()))?;
+            let header = &this.runner.exit_message().header;
+            let (typ, rip) = if intercepted {
+                (
+                    header.typ.0,
+                    this.runner
+                        .exit_message()
+                        .as_message::<HvX64InterceptMessageHeader>()
+                        .rip,
+                )
+            } else {
+                (0, 0)
+            };
+            this.backing
+                .run_history
+                .record(start, intercepted, typ, rip);
+            intercepted
         };
 
         if intercepted {
@@ -2193,6 +2270,7 @@ mod save_restore {
                         stats: _,
                         // Diagnostic history is not saved.
                         io_history: _,
+                        run_history: _,
                         deferred_init,
                     },
                 // Currently only meaningful for CVMs
