@@ -1021,6 +1021,13 @@ impl<'a, T: Backing> UhProcessor<'a, T> {
                     "Guest has reported system crash"
                 );
                 log_vtl2_timer_state();
+                let vp_state = inspect::inspect("", &mut *self).results();
+                tracing::warn!(
+                    CVM_ALLOWED,
+                    now = ?self.vmtime.now(),
+                    vp_state = %vp_state,
+                    "VP state at guest crash"
+                );
 
                 if crash.control.crash_message() {
                     let message_gpa = crash.parameters[3];
