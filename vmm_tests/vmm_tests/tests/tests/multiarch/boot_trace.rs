@@ -650,14 +650,34 @@ async fn reboot_snp_trace_fast_reentry<T: PetriVmmBackend>(
     .await
 }
 
-/// Number of reboots in the SNP reentry comparison traces.
+/// Number of reboots in the SNP crash comparison tests.
 const SNP_COMPARISON_REBOOTS: usize = 3;
 
-macro_rules! snp_reentry_comparison {
-    ($($name:ident: $cmdline:expr),* $(,)?) => {
+/// Boots and reboots like [`traced_boot`], but without sampling OpenHCL, so
+/// that inspect requests cannot wake processors that would otherwise stay
+/// stalled.
+async fn untraced_boot<T: PetriVmmBackend>(
+    config: PetriVmBuilder<T>,
+    reboots: usize,
+) -> anyhow::Result<()> {
+    let (mut vm, mut agent) = config.run().await?;
+    for _ in 0..reboots {
+        agent.ping().await?;
+        agent.reboot().await?;
+        agent = vm.wait_for_reset().await?;
+    }
+    agent.ping().await?;
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+macro_rules! snp_crash_comparison {
+    ($($name:ident: $cmdline:expr, $traced:expr),* $(,)?) => {
         $(
             /// SNP Windows boot and repeated reboots, used to compare guest
-            /// crash rates between lower VTL reentry modes.
+            /// crash rates with and without OpenHCL sampling and between lower
+            /// VTL reentry modes.
             #[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
             async fn $name<T: PetriVmmBackend>(
                 config: PetriVmBuilder<T>,
@@ -669,19 +689,27 @@ macro_rules! snp_reentry_comparison {
                     Some(cmdline) => config.with_openhcl_command_line(cmdline),
                     None => config,
                 };
-                traced_boot(config, &driver, false, SNP_COMPARISON_REBOOTS).await
+                if $traced {
+                    traced_boot(config, &driver, false, SNP_COMPARISON_REBOOTS).await
+                } else {
+                    untraced_boot(config, SNP_COMPARISON_REBOOTS).await
+                }
             }
         )*
     };
 }
 
-snp_reentry_comparison! {
-    snp_reboots_default_a: None,
-    snp_reboots_default_b: None,
-    snp_reboots_default_c: None,
-    snp_reboots_default_d: None,
-    snp_reboots_fast_a: Some(FAST_REENTRY_CMDLINE),
-    snp_reboots_fast_b: Some(FAST_REENTRY_CMDLINE),
-    snp_reboots_fast_c: Some(FAST_REENTRY_CMDLINE),
-    snp_reboots_fast_d: Some(FAST_REENTRY_CMDLINE),
+snp_crash_comparison! {
+    snp_reboots_traced_a: None, true,
+    snp_reboots_traced_b: None, true,
+    snp_reboots_traced_c: None, true,
+    snp_reboots_traced_d: None, true,
+    snp_reboots_untraced_a: None, false,
+    snp_reboots_untraced_b: None, false,
+    snp_reboots_untraced_c: None, false,
+    snp_reboots_untraced_d: None, false,
+    snp_reboots_untraced_fast_a: Some(FAST_REENTRY_CMDLINE), false,
+    snp_reboots_untraced_fast_b: Some(FAST_REENTRY_CMDLINE), false,
+    snp_reboots_untraced_fast_c: Some(FAST_REENTRY_CMDLINE), false,
+    snp_reboots_untraced_fast_d: Some(FAST_REENTRY_CMDLINE), false,
 }
