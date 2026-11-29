@@ -247,7 +247,7 @@ async fn sample_vtl2_cpu(
     }
     let mut busiest = Vec::new();
     for (cpu, mut threads) in per_cpu {
-        threads.sort_by(|a, b| b.0.cmp(&a.0));
+        threads.sort_by_key(|t| std::cmp::Reverse(t.0));
         let top: Vec<_> = threads.into_iter().take(4).map(|(_, s)| s).collect();
         busiest.push(format!("cpu{cpu}: {}", top.join(" ")));
     }
