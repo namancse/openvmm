@@ -650,46 +650,38 @@ async fn reboot_snp_trace_fast_reentry<T: PetriVmmBackend>(
     .await
 }
 
-/// A second copy of [`reboot_snp_trace`], to collect more default-reentry
-/// samples per run.
-#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
-async fn reboot_snp_trace_again<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    _: (),
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    traced_boot(config, &driver, false, 2).await
+/// Number of reboots in the SNP reentry comparison traces.
+const SNP_COMPARISON_REBOOTS: usize = 3;
+
+macro_rules! snp_reentry_comparison {
+    ($($name:ident: $cmdline:expr),* $(,)?) => {
+        $(
+            /// SNP Windows boot and repeated reboots, used to compare guest
+            /// crash rates between lower VTL reentry modes.
+            #[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
+            async fn $name<T: PetriVmmBackend>(
+                config: PetriVmBuilder<T>,
+                _: (),
+                driver: DefaultDriver,
+            ) -> anyhow::Result<()> {
+                let cmdline: Option<&str> = $cmdline;
+                let config = match cmdline {
+                    Some(cmdline) => config.with_openhcl_command_line(cmdline),
+                    None => config,
+                };
+                traced_boot(config, &driver, false, SNP_COMPARISON_REBOOTS).await
+            }
+        )*
+    };
 }
 
-/// [`reboot_snp_trace`] with OpenHCL info and debug logs kept off the console.
-#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
-async fn reboot_snp_trace_quiet_console<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    _: (),
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    traced_boot(
-        config.with_openhcl_command_line(QUIET_CONSOLE_CMDLINE),
-        &driver,
-        false,
-        2,
-    )
-    .await
-}
-
-/// A second copy of [`reboot_snp_trace_quiet_console`], to collect more
-/// samples per run.
-#[vmm_test(hyperv_openhcl_uefi_x64[snp](vhd(windows_datacenter_core_2025_x64_prepped)))]
-async fn reboot_snp_trace_quiet_console_again<T: PetriVmmBackend>(
-    config: PetriVmBuilder<T>,
-    _: (),
-    driver: DefaultDriver,
-) -> anyhow::Result<()> {
-    traced_boot(
-        config.with_openhcl_command_line(QUIET_CONSOLE_CMDLINE),
-        &driver,
-        false,
-        2,
-    )
-    .await
+snp_reentry_comparison! {
+    snp_reboots_default_a: None,
+    snp_reboots_default_b: None,
+    snp_reboots_default_c: None,
+    snp_reboots_default_d: None,
+    snp_reboots_fast_a: Some(FAST_REENTRY_CMDLINE),
+    snp_reboots_fast_b: Some(FAST_REENTRY_CMDLINE),
+    snp_reboots_fast_c: Some(FAST_REENTRY_CMDLINE),
+    snp_reboots_fast_d: Some(FAST_REENTRY_CMDLINE),
 }
