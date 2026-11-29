@@ -1021,12 +1021,9 @@ impl<'a, T: Backing> UhProcessor<'a, T> {
                     "Guest has reported system crash"
                 );
                 log_vtl2_timer_state();
-                let vp_state = inspect::inspect("", &mut *self).results();
-                tracing::warn!(
-                    CVM_ALLOWED,
-                    now = ?self.vmtime.now(),
-                    vp_state = %vp_state,
-                    "VP state at guest crash"
+                log_vp_state(
+                    self.vmtime.now(),
+                    inspect::inspect("", &mut *self).results(),
                 );
 
                 if crash.control.crash_message() {
@@ -1506,4 +1503,75 @@ fn log_vtl2_timer_state() {
         local_timer,
         "VTL2 timer state at guest crash"
     );
+}
+
+/// Logs the parts of a VP's inspect tree that describe its timers,
+/// interrupt state, and wake state, split into lines that fit in a kmsg
+/// record.
+#[cfg(guest_arch = "x86_64")]
+fn log_vp_state(now: vmcore::vmtime::VmTime, node: inspect::Node) {
+    fn flatten(prefix: &str, node: &inspect::Node, out: &mut Vec<String>) {
+        match node {
+            inspect::Node::Dir(entries) => {
+                for entry in entries {
+                    let path = if prefix.is_empty() {
+                        entry.name.clone()
+                    } else {
+                        format!("{prefix}/{}", entry.name)
+                    };
+                    flatten(&path, &entry.node, out);
+                }
+            }
+            inspect::Node::Value(value) => out.push(format!("{prefix}={value}")),
+            _ => {}
+        }
+    }
+
+    const KEYS: &[&str] = &[
+        "apic",
+        "timer",
+        "lvt",
+        "tpr",
+        "isr",
+        "irr",
+        "wake",
+        "vmtime",
+        "halt",
+        "activity",
+        "pending",
+        "stimer",
+        "synic",
+        "sint",
+        "deliver",
+        "exit_stats/0",
+        "kernel_returns",
+        "interrupt",
+        "nmi",
+        "idle",
+        "general_stats/0",
+        "vmsa_additional",
+        "crash_reg",
+    ];
+    let mut entries = Vec::new();
+    flatten("", &node, &mut entries);
+    let entries = entries
+        .into_iter()
+        .filter(|e| {
+            let key = e.split('=').next().unwrap_or("").to_ascii_lowercase();
+            KEYS.iter().any(|k| key.contains(k))
+        })
+        .collect::<Vec<_>>();
+
+    let mut line = String::new();
+    let mut part = 0;
+    for entry in entries {
+        if !line.is_empty() && line.len() + entry.len() > 700 {
+            tracing::warn!(CVM_ALLOWED, ?now, part, state = %line, "VP state at guest crash");
+            line.clear();
+            part += 1;
+        }
+        line.push_str(&entry);
+        line.push(' ');
+    }
+    tracing::warn!(CVM_ALLOWED, ?now, part, state = %line, "VP state at guest crash");
 }
