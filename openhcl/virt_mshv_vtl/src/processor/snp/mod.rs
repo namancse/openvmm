@@ -245,6 +245,22 @@ impl HardwareIsolatedGuestTimer<SnpBacked> for SnpKernelGuestTimer {
                 expired = update.expired,
                 "synchronizing kernel STIMER0 update"
             );
+            // The kernel stamps the write with its own reference counter. Log
+            // when it disagrees with the reference time used here, since the
+            // due time is rebuilt from the kernel's stamp.
+            let ref_time_now = vp.backing.cvm.hv[GuestVtl::Vtl0].ref_time_now();
+            let skew = update.programmed_ref_time as i64 - ref_time_now as i64;
+            if skew.abs() > 100_000 {
+                tracelimit::warn_ratelimited!(
+                    CVM_ALLOWED,
+                    skew_100ns = skew,
+                    programmed_ref_time = update.programmed_ref_time,
+                    ref_time_now,
+                    count = update.count,
+                    expired = update.expired,
+                    "kernel STIMER0 update stamped with a different reference time"
+                );
+            }
             // Kernel expiry only wakes VTL2. Reconstructing the original due
             // time lets the normal SynIC scan perform the sole delivery.
             vp.backing.cvm.hv[GuestVtl::Vtl0].synic.set_stimer_count_at(
