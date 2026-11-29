@@ -1020,6 +1020,7 @@ impl<'a, T: Backing> UhProcessor<'a, T> {
                     ?crash,
                     "Guest has reported system crash"
                 );
+                log_vtl2_timer_state();
 
                 if crash.control.crash_message() {
                     let message_gpa = crash.parameters[3];
@@ -1422,4 +1423,80 @@ impl<B: Backing> hv1_hypercall::RestorePartitionTime for UhHypercallHandler<'_, 
         }
         Ok(())
     }
+}
+
+/// Logs a summary of the VTL2 hrtimer and clock event state, to show whether
+/// VTL2 timers that drive emulated guest timers were still being serviced
+/// when the guest crashed.
+#[cfg(guest_arch = "x86_64")]
+fn log_vtl2_timer_state() {
+    let timer_list = std::fs::read_to_string("/proc/timer_list").unwrap_or_default();
+    let mut now = "";
+    let mut cpu = None;
+    let mut device_cpu = None;
+    let mut seen_first = false;
+    let mut summary: Vec<String> = Vec::new();
+    for line in timer_list.lines() {
+        let line = line.trim();
+        let value = || {
+            line.split(':')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(" nsecs")
+        };
+        if let Some(rest) = line.strip_prefix("now at ") {
+            now = rest.trim_end_matches(" nsecs");
+        } else if let Some(n) = line.strip_prefix("cpu: ") {
+            cpu = Some(n.trim().to_owned());
+            device_cpu = None;
+            seen_first = false;
+        } else if let Some(n) = line.strip_prefix("Per CPU device: ") {
+            device_cpu = Some(n.trim().to_owned());
+            cpu = None;
+        } else if line.starts_with("Tick Device") || line.starts_with("Broadcast device") {
+            cpu = None;
+            device_cpu = None;
+        } else if let Some(n) = &cpu {
+            if line.starts_with(".expires_next")
+                || line.starts_with(".nr_events")
+                || line.starts_with(".nr_hangs")
+            {
+                summary.push(format!(
+                    "cpu{n}{}={}",
+                    line[..line.find(':').unwrap_or(0)].trim(),
+                    value()
+                ));
+            } else if let Some(pos) = line.find("[in ").filter(|_| !seen_first) {
+                let first = line[pos + 4..].split(' ').next().unwrap_or("");
+                summary.push(format!("cpu{n}.first_in={first}"));
+                seen_first = true;
+            }
+        } else if let Some(n) = &device_cpu {
+            if line.starts_with("next_event:") || line.starts_with("mode:") {
+                summary.push(format!(
+                    "dev{n}.{}={}",
+                    line[..line.find(':').unwrap_or(0)].trim(),
+                    value()
+                ));
+            }
+        }
+    }
+    let interrupts = std::fs::read_to_string("/proc/interrupts").unwrap_or_default();
+    let local_timer = interrupts
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            l.starts_with("LOC:") || l.starts_with("HVS:") || l.starts_with("RES:")
+        })
+        .map(|l| l.split_whitespace().take(4).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    tracing::warn!(
+        CVM_ALLOWED,
+        now,
+        timers = summary.join(" "),
+        local_timer,
+        "VTL2 timer state at guest crash"
+    );
 }
