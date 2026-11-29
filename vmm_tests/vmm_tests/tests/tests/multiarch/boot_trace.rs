@@ -384,8 +384,9 @@ async fn sample(driver: &DefaultDriver, diag: &OpenHclDiagHandler, phase: &str, 
                 tracing::info!(
                     phase,
                     elapsed,
-                    "PCAT_TRACE: vp{vp} startup runs total={} first={} | first io={} | watched={}",
+                    "PCAT_TRACE: vp{vp} startup runs total={} init={} first={} | first io={} | watched={}",
                     value(&vps, &format!("{vp}/backing/run_history/total")),
+                    value(&vps, &format!("{vp}/backing/run_history/init_state")),
                     value(&vps, &format!("{vp}/backing/run_history/first")),
                     value(&vps, &format!("{vp}/backing/io_history/first")),
                     value(&vps, &format!("{vp}/backing/io_history/watched")),
@@ -590,22 +591,23 @@ async fn reboot_snp_trace<T: PetriVmmBackend>(
     traced_boot(config, &driver, false, 2).await
 }
 
-/// OpenHCL command line that makes the VP thread reenter VTL0 itself while
-/// marked idle with the scheduler tick stopped.
-const PLAY_IDLE_REENTRY_CMDLINE: &str = "OPENHCL_ENTER_MODE_SECOND=play_idle";
+/// OpenHCL command line that keeps OpenHCL info and debug logs off the VTL2
+/// serial console, so that the console printer thread does not compete with
+/// the idle task that runs VTL0 in the default reentry mode.
+const QUIET_CONSOLE_CMDLINE: &str = "loglevel=5";
 
-/// [`boot_pcat_trace`] with play-idle lower VTL reentry.
+/// [`boot_pcat_trace`] with OpenHCL info and debug logs kept off the console.
 #[vmm_test(
     hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
     hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
 )]
-async fn boot_pcat_trace_play_idle_reentry<T: PetriVmmBackend>(
+async fn boot_pcat_trace_quiet_console<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
     traced_boot(
-        config.with_openhcl_command_line(PLAY_IDLE_REENTRY_CMDLINE),
+        config.with_openhcl_command_line(QUIET_CONSOLE_CMDLINE),
         &driver,
         true,
         0,
@@ -613,18 +615,18 @@ async fn boot_pcat_trace_play_idle_reentry<T: PetriVmmBackend>(
     .await
 }
 
-/// [`reboot_pcat_trace`] with play-idle lower VTL reentry.
+/// [`reboot_pcat_trace`] with OpenHCL info and debug logs kept off the console.
 #[vmm_test(
     hyperv_openhcl_pcat_x64(vhd(windows_datacenter_core_2022_x64)),
     hyperv_openhcl_pcat_x64(vhd(ubuntu_2504_server_x64))
 )]
-async fn reboot_pcat_trace_play_idle_reentry<T: PetriVmmBackend>(
+async fn reboot_pcat_trace_quiet_console<T: PetriVmmBackend>(
     config: PetriVmBuilder<T>,
     _: (),
     driver: DefaultDriver,
 ) -> anyhow::Result<()> {
     traced_boot(
-        config.with_openhcl_command_line(PLAY_IDLE_REENTRY_CMDLINE),
+        config.with_openhcl_command_line(QUIET_CONSOLE_CMDLINE),
         &driver,
         true,
         1,

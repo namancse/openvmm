@@ -151,18 +151,87 @@ fn trace_now_us() -> u64 {
 #[derive(Default)]
 struct RunHistory {
     total: u64,
-    records: Vec<(u64, u64, bool, u32, u64)>,
+    /// VTL0 state read back right after startup suspend was requested.
+    init_state: Option<Vtl0RunState>,
+    records: Vec<RunRecord>,
+}
+
+/// VTL0 internal activity state, CS selector and RIP, as seen by the
+/// hypervisor.
+#[derive(Copy, Clone)]
+struct Vtl0RunState {
+    activity: u64,
+    cs: u16,
+    rip: u64,
+}
+
+impl Vtl0RunState {
+    fn read<'a>(runner: &mut ioctl::ProcessorRunner<'a, MshvX64<'a>>) -> Option<Self> {
+        let names = [
+            HvX64RegisterName::InternalActivityState,
+            HvX64RegisterName::Cs,
+            HvX64RegisterName::Rip,
+        ];
+        let mut values = [FromZeros::new_zeroed(); 3];
+        runner
+            .get_vp_registers(GuestVtl::Vtl0, &names, &mut values)
+            .ok()?;
+        Some(Self {
+            activity: values[0].as_u64(),
+            cs: hvdef::HvX64SegmentRegister::from(values[1]).selector,
+            rip: values[2].as_u64(),
+        })
+    }
+}
+
+impl std::fmt::Display for Vtl0RunState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a{:x}/{:04x}:{:x}", self.activity, self.cs, self.rip)
+    }
+}
+
+struct RunRecord {
+    start_us: u64,
+    duration_us: u64,
+    intercepted: bool,
+    message_type: u32,
+    rip: u64,
+    before: Option<Vtl0RunState>,
+    after: Option<Vtl0RunState>,
 }
 
 impl RunHistory {
-    fn record(&mut self, start_us: u64, intercepted: bool, message_type: u32, rip: u64) {
+    fn wants_state(&self) -> bool {
+        self.records.len() < RUN_HISTORY_LEN
+    }
+
+    fn record(
+        &mut self,
+        start_us: u64,
+        intercepted: bool,
+        message_type: u32,
+        rip: u64,
+        before: Option<Vtl0RunState>,
+        after: Option<Vtl0RunState>,
+    ) {
         self.total += 1;
         if self.records.len() < RUN_HISTORY_LEN {
-            let duration = trace_now_us().saturating_sub(start_us);
-            self.records
-                .push((start_us, duration, intercepted, message_type, rip));
+            let duration_us = trace_now_us().saturating_sub(start_us);
+            self.records.push(RunRecord {
+                start_us,
+                duration_us,
+                intercepted,
+                message_type,
+                rip,
+                before,
+                after,
+            });
         }
     }
+}
+
+fn format_run_state(state: &Option<Vtl0RunState>) -> String {
+    state.map_or_else(|| "?".to_owned(), |s| s.to_string())
 }
 
 impl Inspect for RunHistory {
@@ -170,17 +239,25 @@ impl Inspect for RunHistory {
         let runs = self
             .records
             .iter()
-            .map(|(start, duration, intercepted, typ, rip)| {
-                if *intercepted {
-                    format!("{start}us+{duration}us:{typ:#x}@{rip:#x}")
+            .map(|r| {
+                let exit = if r.intercepted {
+                    format!("{:#x}@{:#x}", r.message_type, r.rip)
                 } else {
-                    format!("{start}us+{duration}us:none")
-                }
+                    "none".to_owned()
+                };
+                format!(
+                    "{}us+{}us:{exit}[{}>{}]",
+                    r.start_us,
+                    r.duration_us,
+                    format_run_state(&r.before),
+                    format_run_state(&r.after)
+                )
             })
             .collect::<Vec<_>>()
             .join(" ");
         req.respond()
             .field("total", self.total)
+            .field("init_state", format_run_state(&self.init_state))
             .field("first", runs);
     }
 }
@@ -395,6 +472,7 @@ impl BackingPrivate for HypervisorBackedX86 {
                     true
                 }
             };
+            this.backing.run_history.init_state = Vtl0RunState::read(&mut this.runner);
         }
     }
 
@@ -472,6 +550,10 @@ impl BackingPrivate for HypervisorBackedX86 {
             .map_err(|e| dev.fatal_error(ioctl::Error::Sidecar(e).into()))?
         } else {
             this.unlock_tlb_lock(Vtl::Vtl2);
+            let want_state = this.backing.run_history.wants_state();
+            let before = want_state
+                .then(|| Vtl0RunState::read(&mut this.runner))
+                .flatten();
             let start = trace_now_us();
             let intercepted = this
                 .runner
@@ -489,9 +571,12 @@ impl BackingPrivate for HypervisorBackedX86 {
             } else {
                 (0, 0)
             };
+            let after = want_state
+                .then(|| Vtl0RunState::read(&mut this.runner))
+                .flatten();
             this.backing
                 .run_history
-                .record(start, intercepted, typ, rip);
+                .record(start, intercepted, typ, rip, before, after);
             intercepted
         };
 
