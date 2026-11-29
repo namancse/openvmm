@@ -1685,10 +1685,33 @@ impl UhProcessor<'_, SnpBacked> {
 
         self.shared.guest_timer.begin_vtl_transition(self, next_vtl);
 
+        let run_start = std::time::Instant::now();
+        let sched_before = SchedSample::recent(run_start);
         let mut has_intercept = self
             .runner
             .run()
             .map_err(|e| dev.fatal_error(SnpRunVpError::RunVpError(e).into()))?;
+        let run_elapsed = run_start.elapsed();
+        if run_elapsed > std::time::Duration::from_millis(500) {
+            let transitions =
+                std::fs::read_to_string("/sys/class/misc/mshv_hvcall/mshv_vtl_transitions")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            tracelimit::warn_ratelimited!(
+                CVM_ALLOWED,
+                vp = self.vp_index().index(),
+                elapsed_ms = run_elapsed.as_millis() as u64,
+                sched = %SchedSample::delta_since(sched_before),
+                ?activity,
+                halted_hlt = offload_flags.halted_hlt(),
+                halted_idle = offload_flags.halted_idle(),
+                enter_mode = ?self.runner.enter_mode().map(|m| *m),
+                transitions,
+                "long lower VTL run"
+            );
+        }
 
         // A successful run can return VMSA state without a SynIC message.
         has_intercept &= self.runner.exit_message().header.typ != HvMessageType::HvMessageTypeNone;
@@ -3475,6 +3498,58 @@ mod save_restore {
 
         fn restore(&mut self, state: Self::SavedState) -> Result<(), RestoreError> {
             match state {}
+        }
+    }
+}
+
+/// A sample of the calling thread's scheduler statistics, used to tell
+/// whether a long lower VTL run was spent on the CPU or waiting to run.
+#[derive(Copy, Clone)]
+struct SchedSample {
+    at: std::time::Instant,
+    run_ns: u64,
+    wait_ns: u64,
+}
+
+thread_local! {
+    static LAST_SCHED_SAMPLE: std::cell::Cell<Option<SchedSample>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl SchedSample {
+    fn read() -> Option<Self> {
+        let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let mut fields = text.split_whitespace().map(|f| f.parse::<u64>().ok());
+        Some(Self {
+            at: std::time::Instant::now(),
+            run_ns: fields.next()??,
+            wait_ns: fields.next()??,
+        })
+    }
+
+    /// Returns a sample at most 100 ms old, refreshing it if needed.
+    fn recent(now: std::time::Instant) -> Option<Self> {
+        LAST_SCHED_SAMPLE.with(|last| {
+            let sample = match last.get() {
+                Some(s) if now.duration_since(s.at) < std::time::Duration::from_millis(100) => {
+                    Some(s)
+                }
+                _ => Self::read(),
+            };
+            last.set(sample);
+            sample
+        })
+    }
+
+    fn delta_since(before: Option<Self>) -> String {
+        match (before, Self::read()) {
+            (Some(b), Some(a)) => format!(
+                "over {}ms: on_cpu={}ms runqueue_wait={}ms",
+                a.at.duration_since(b.at).as_millis(),
+                a.run_ns.saturating_sub(b.run_ns) / 1_000_000,
+                a.wait_ns.saturating_sub(b.wait_ns) / 1_000_000
+            ),
+            _ => "unavailable".to_owned(),
         }
     }
 }
