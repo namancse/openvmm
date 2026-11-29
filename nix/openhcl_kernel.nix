@@ -18,11 +18,11 @@ let
   hashes = {
     hcl-main = {
       std = {
-        x64 = "sha256-f49F75tyqnN5sTpIuXmbYqhdVVpmA9vu8pkJF0v/Mo4=";
-        arm64 = "sha256-HuyIjM6LrcipmpcuB5dmwWs3ViIJ53/sjfY6Uf6Vnz0=";
+        x64 = "sha256-ItleUKI7kkU5p33U85swuw8/y1TkqoTsp37opWF/Cdc=";
+        arm64 = "sha256-cERzTLAPE9gLZ2AeHsjhB0c8oVsjHqcqNHBDn8Zz5bY=";
       };
       cvm = {
-        x64 = "sha256-XNA8F3/dsvqzrvPIhMwUvnbTiKRgFXZBsjG2AXGsEDU=";
+        x64 = "sha256-AOgzgtmknmYIpksqORUhXuA8xtkyBgefKcu5EEveAII=";
         arm64 = throw "openhcl-kernel: cvm arm64 variant not available";
       };
     };
