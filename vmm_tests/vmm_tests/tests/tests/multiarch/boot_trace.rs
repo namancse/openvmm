@@ -699,17 +699,13 @@ macro_rules! snp_crash_comparison {
     };
 }
 
-/// OpenHCL command line that makes every SNP lower VTL exit return to user
-/// mode instead of being handled by the kernel.
-const NO_KERNEL_EXIT_OFFLOAD_CMDLINE: &str = "OPENHCL_SNP_DISABLE_KERNEL_EXIT_OFFLOAD=1";
-
 snp_crash_comparison! {
     snp_reboots_default_a: None, false,
     snp_reboots_default_b: None, false,
     snp_reboots_default_c: None, false,
     snp_reboots_default_d: None, false,
-    snp_reboots_no_offload_a: Some(NO_KERNEL_EXIT_OFFLOAD_CMDLINE), false,
-    snp_reboots_no_offload_b: Some(NO_KERNEL_EXIT_OFFLOAD_CMDLINE), false,
-    snp_reboots_no_offload_c: Some(NO_KERNEL_EXIT_OFFLOAD_CMDLINE), false,
-    snp_reboots_no_offload_d: Some(NO_KERNEL_EXIT_OFFLOAD_CMDLINE), false,
+    snp_reboots_default_e: None, false,
+    snp_reboots_default_f: None, false,
+    snp_reboots_default_g: None, false,
+    snp_reboots_default_h: None, false,
 }

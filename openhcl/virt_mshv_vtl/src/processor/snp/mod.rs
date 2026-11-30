@@ -231,7 +231,7 @@ impl HardwareIsolatedGuestTimer<SnpBacked> for SnpKernelGuestTimer {
 
     fn begin_vtl_transition(&self, vp: &mut UhProcessor<'_, SnpBacked>, vtl: GuestVtl) {
         vp.runner.set_stimer0_config(
-            (vtl == GuestVtl::Vtl0 && !kernel_exit_offload_disabled())
+            (vtl == GuestVtl::Vtl0)
                 .then(|| vp.backing.cvm.hv[GuestVtl::Vtl0].synic.stimer_config(0)),
         );
     }
@@ -1671,8 +1671,7 @@ impl UhProcessor<'_, SnpBacked> {
         }
 
         let x2apic_enabled = self.backing.cvm.lapics[next_vtl].lapic.x2apic_enabled();
-        let offload_enabled = self.backing.cvm.lapics[next_vtl].lapic.can_offload_irr()
-            && !kernel_exit_offload_disabled();
+        let offload_enabled = self.backing.cvm.lapics[next_vtl].lapic.can_offload_irr();
         let offload_flags = hcl_intr_offload_flags::new()
             .with_offload_intr_inject(offload_enabled)
             .with_offload_x2apic(offload_enabled && x2apic_enabled)
@@ -3553,18 +3552,4 @@ impl SchedSample {
             _ => "unavailable".to_owned(),
         }
     }
-}
-
-/// Returns whether the test-only `OPENHCL_SNP_DISABLE_KERNEL_EXIT_OFFLOAD`
-/// setting disables the kernel's handling of lower VTL exits, so that every
-/// exit returns to user mode.
-fn kernel_exit_offload_disabled() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        let disabled = std::env::var_os("OPENHCL_SNP_DISABLE_KERNEL_EXIT_OFFLOAD").is_some();
-        if disabled {
-            tracing::warn!(CVM_ALLOWED, "kernel lower VTL exit offload disabled");
-        }
-        disabled
-    })
 }
