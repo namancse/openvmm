@@ -400,7 +400,10 @@ impl PetriVmmBackend for HyperVPetriBackend {
                     MachineArch::Aarch64 => COM3_MIN_WINVER_AARCH64,
                 };
 
-            properties.is_openhcl && is_not_vbs && is_supported_winver
+            // Test-only: keep COM3 off so OpenHCL uses console=ttynull, as
+            // in production, and read kmsg through diag_client instead.
+            let _ = (is_not_vbs, is_supported_winver);
+            false
         };
 
         // devnote: The imc_hiv and management_vtl_settings temp files are
